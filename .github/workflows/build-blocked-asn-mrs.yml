@@ -1,0 +1,126 @@
+name: Build blocked-asn rulesets
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 0,12 * * *"
+  push:
+    paths:
+      - .github/workflows/build-blocked-asn-mrs.yml
+      - mihomo/rule-sets/blocked-asn.yaml
+      - scripts/build_blocked_asn_mrs.py
+  pull_request:
+    paths:
+      - .github/workflows/build-blocked-asn-mrs.yml
+      - mihomo/rule-sets/blocked-asn.yaml
+      - scripts/build_blocked_asn_mrs.py
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-blocked-asn-rulesets-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MIHOMO_VERSION: v1.19.24
+      GENERATED_DIR: scripts/dist/mihomo/rule-sets
+      OUTPUT_MRS: mihomo/rule-sets/blocked-asn.mrs
+      OUTPUT_LIST: mihomo/rule-sets/blocked-asn.list
+      OUTPUT_MAXMIND_MRS: mihomo/rule-sets/blocked-asn-maxmind.mrs
+      OUTPUT_MAXMIND_LIST: mihomo/rule-sets/blocked-asn-maxmind.list
+      NETWORKSDB_API_KEY: ${{ secrets.NETWORKSDB_API_KEY }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download Mihomo
+        run: |
+          mkdir -p .tools
+          curl -fsSLo .tools/mihomo.gz "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-compatible-${MIHOMO_VERSION}.gz"
+          gunzip -c .tools/mihomo.gz > .tools/mihomo
+          chmod +x .tools/mihomo
+          ./.tools/mihomo -v
+
+      - name: Build blocked-asn MetaCubeX rulesets
+        run: |
+          python scripts/build_blocked_asn_mrs.py \
+            --method metacubex \
+            --source mihomo/rule-sets/blocked-asn.yaml \
+            --generated-yaml "${GENERATED_DIR}/blocked-asn-ipcidr.yaml" \
+            --output "${OUTPUT_MRS}" \
+            --output-list "${OUTPUT_LIST}" \
+            --report "${GENERATED_DIR}/blocked-asn-report.json" \
+            --mihomo ./.tools/mihomo
+
+      - name: Build blocked-asn MaxMind rulesets
+        run: |
+          maxmind_args=()
+          if [ -n "${NETWORKSDB_API_KEY:-}" ]; then
+            maxmind_args+=(--include-provider vercel)
+          else
+            echo "NETWORKSDB_API_KEY is not set; skipping Vercel enrichment"
+          fi
+
+          python scripts/build_blocked_asn_mrs.py \
+            --method maxmind \
+            --source mihomo/rule-sets/blocked-asn.yaml \
+            --generated-yaml "${GENERATED_DIR}/blocked-asn-maxmind-ipcidr.yaml" \
+            --output "${OUTPUT_MAXMIND_MRS}" \
+            --output-list "${OUTPUT_MAXMIND_LIST}" \
+            --report "${GENERATED_DIR}/blocked-asn-maxmind-report.json" \
+            --mihomo ./.tools/mihomo \
+            "${maxmind_args[@]}"
+
+      - name: Show output sizes
+        run: |
+          ls -lh "${OUTPUT_MRS}"
+          ls -lh "${OUTPUT_LIST}"
+          ls -lh "${OUTPUT_MAXMIND_MRS}"
+          ls -lh "${OUTPUT_MAXMIND_LIST}"
+          ls -lh "${GENERATED_DIR}"
+
+      - name: Commit generated rulesets
+        if: github.event_name != 'pull_request'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add \
+            "${OUTPUT_MRS}" \
+            "${OUTPUT_LIST}" \
+            "${OUTPUT_MAXMIND_MRS}" \
+            "${OUTPUT_MAXMIND_LIST}"
+          if git diff --cached --quiet; then
+            echo "No blocked-asn ruleset changes"
+          else
+            git commit -m "Update blocked ASN rulesets"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: blocked-asn-mihomo-rulesets
+          path: |
+            scripts/dist/mihomo/rule-sets/blocked-asn-ipcidr.yaml
+            mihomo/rule-sets/blocked-asn.mrs
+            mihomo/rule-sets/blocked-asn.list
+            scripts/dist/mihomo/rule-sets/blocked-asn-report.json
+            scripts/dist/mihomo/rule-sets/blocked-asn-maxmind-ipcidr.yaml
+            mihomo/rule-sets/blocked-asn-maxmind.mrs
+            mihomo/rule-sets/blocked-asn-maxmind.list
+            scripts/dist/mihomo/rule-sets/blocked-asn-maxmind-report.json
+          if-no-files-found: error
+          retention-days: 30
