@@ -1,0 +1,116 @@
+name: Build extra rulesets
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "43 4 * * *"
+  push:
+    paths:
+      - .github/workflows/build-extra-rulesets.yml
+      - scripts/build_extra_rulesets.py
+  pull_request:
+    paths:
+      - .github/workflows/build-extra-rulesets.yml
+      - scripts/build_extra_rulesets.py
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-extra-rulesets-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SING_BOX_VERSION: v1.14.0
+      OUTPUT_DIR: extra/rule-sets
+      REPORT_DIR: scripts/dist/extra
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download sing-box
+        run: |
+          mkdir -p .tools
+          version="${SING_BOX_VERSION#v}"
+          archive="sing-box-${version}-linux-amd64"
+          curl -fsSLo .tools/sing-box.tar.gz "https://github.com/SagerNet/sing-box/releases/download/${SING_BOX_VERSION}/${archive}.tar.gz"
+          tar -xzf .tools/sing-box.tar.gz -C .tools --strip-components=1 "${archive}/sing-box"
+          chmod +x .tools/sing-box
+          ./.tools/sing-box version
+
+      - name: Build extra sing-box rulesets
+        run: |
+          python scripts/build_extra_rulesets.py \
+            --output-dir "${OUTPUT_DIR}" \
+            --report-dir "${REPORT_DIR}" \
+            --sing-box ./.tools/sing-box
+
+      - name: Verify rulesets load in sing-box
+        run: |
+          cat > .tools/rule-set-check.json <<'JSON'
+          {
+            "log": { "level": "error" },
+            "outbounds": [{ "tag": "direct", "type": "direct" }],
+            "route": {
+              "rules": [
+                {
+                  "rule_set": ["torrent-trackers", "torrent-websites", "games-direct"],
+                  "outbound": "direct"
+                }
+              ],
+              "rule_set": [
+                { "tag": "torrent-trackers", "type": "local", "format": "binary", "path": "extra/rule-sets/torrent-trackers.srs" },
+                { "tag": "torrent-websites", "type": "local", "format": "binary", "path": "extra/rule-sets/torrent-websites.srs" },
+                { "tag": "games-direct", "type": "local", "format": "binary", "path": "extra/rule-sets/games-direct.srs" }
+              ]
+            }
+          }
+          JSON
+          ./.tools/sing-box check -c .tools/rule-set-check.json
+
+      - name: Show output sizes
+        run: |
+          ls -lh "${OUTPUT_DIR}"
+          ls -lh "${REPORT_DIR}"
+
+      - name: Commit generated rulesets
+        if: github.event_name != 'pull_request'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "${OUTPUT_DIR}"
+          if git diff --cached --quiet; then
+            echo "No extra ruleset changes"
+          else
+            git commit -m "Update extra rulesets"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: extra-rulesets
+          path: |
+            extra/rule-sets/torrent-trackers.json
+            extra/rule-sets/torrent-trackers.srs
+            extra/rule-sets/torrent-websites.json
+            extra/rule-sets/torrent-websites.srs
+            extra/rule-sets/games-direct.json
+            extra/rule-sets/games-direct.srs
+            scripts/dist/extra/torrent-trackers-report.json
+            scripts/dist/extra/torrent-websites-report.json
+            scripts/dist/extra/games-direct-report.json
+          if-no-files-found: error
+          retention-days: 30
