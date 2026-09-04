@@ -28,11 +28,14 @@ jobs:
     timeout-minutes: 30
     env:
       MIHOMO_VERSION: v1.19.24
+      SING_BOX_VERSION: v1.14.0
       GENERATED_DIR: scripts/dist/mihomo/rule-sets
       OUTPUT_MRS: mihomo/rule-sets/blocked-asn.mrs
       OUTPUT_LIST: mihomo/rule-sets/blocked-asn.list
+      OUTPUT_SRS: sing-box/rule-sets/blocked-asn.srs
       OUTPUT_MAXMIND_MRS: mihomo/rule-sets/blocked-asn-maxmind.mrs
       OUTPUT_MAXMIND_LIST: mihomo/rule-sets/blocked-asn-maxmind.list
+      OUTPUT_MAXMIND_SRS: sing-box/rule-sets/blocked-asn-maxmind.srs
       NETWORKSDB_API_KEY: ${{ secrets.NETWORKSDB_API_KEY }}
       PYTHONUNBUFFERED: "1"
     steps:
@@ -54,6 +57,16 @@ jobs:
           chmod +x .tools/mihomo
           ./.tools/mihomo -v
 
+      - name: Download sing-box
+        run: |
+          mkdir -p .tools
+          version="${SING_BOX_VERSION#v}"
+          archive="sing-box-${version}-linux-amd64"
+          curl -fsSLo .tools/sing-box.tar.gz "https://github.com/SagerNet/sing-box/releases/download/${SING_BOX_VERSION}/${archive}.tar.gz"
+          tar -xzf .tools/sing-box.tar.gz -C .tools --strip-components=1 "${archive}/sing-box"
+          chmod +x .tools/sing-box
+          ./.tools/sing-box version
+
       - name: Build blocked-asn MetaCubeX rulesets
         run: |
           python scripts/build_blocked_asn_mrs.py \
@@ -63,7 +76,10 @@ jobs:
             --output "${OUTPUT_MRS}" \
             --output-list "${OUTPUT_LIST}" \
             --report "${GENERATED_DIR}/blocked-asn-report.json" \
-            --mihomo ./.tools/mihomo
+            --mihomo ./.tools/mihomo \
+            --sing-box ./.tools/sing-box \
+            --output-srs "${OUTPUT_SRS}" \
+            --generated-srs-json "${GENERATED_DIR}/blocked-asn-ipcidr.json"
 
       - name: Build blocked-asn MaxMind rulesets
         run: |
@@ -82,14 +98,19 @@ jobs:
             --output-list "${OUTPUT_MAXMIND_LIST}" \
             --report "${GENERATED_DIR}/blocked-asn-maxmind-report.json" \
             --mihomo ./.tools/mihomo \
+            --sing-box ./.tools/sing-box \
+            --output-srs "${OUTPUT_MAXMIND_SRS}" \
+            --generated-srs-json "${GENERATED_DIR}/blocked-asn-maxmind-ipcidr.json" \
             "${maxmind_args[@]}"
 
       - name: Show output sizes
         run: |
           ls -lh "${OUTPUT_MRS}"
           ls -lh "${OUTPUT_LIST}"
+          ls -lh "${OUTPUT_SRS}"
           ls -lh "${OUTPUT_MAXMIND_MRS}"
           ls -lh "${OUTPUT_MAXMIND_LIST}"
+          ls -lh "${OUTPUT_MAXMIND_SRS}"
           ls -lh "${GENERATED_DIR}"
 
       - name: Commit generated rulesets
@@ -100,8 +121,10 @@ jobs:
           git add \
             "${OUTPUT_MRS}" \
             "${OUTPUT_LIST}" \
+            "${OUTPUT_SRS}" \
             "${OUTPUT_MAXMIND_MRS}" \
-            "${OUTPUT_MAXMIND_LIST}"
+            "${OUTPUT_MAXMIND_LIST}" \
+            "${OUTPUT_MAXMIND_SRS}"
           if git diff --cached --quiet; then
             echo "No blocked-asn ruleset changes"
           else
@@ -112,15 +135,19 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: blocked-asn-mihomo-rulesets
+          name: blocked-asn-rulesets
           path: |
             scripts/dist/mihomo/rule-sets/blocked-asn-ipcidr.yaml
+            scripts/dist/mihomo/rule-sets/blocked-asn-ipcidr.json
             mihomo/rule-sets/blocked-asn.mrs
             mihomo/rule-sets/blocked-asn.list
+            sing-box/rule-sets/blocked-asn.srs
             scripts/dist/mihomo/rule-sets/blocked-asn-report.json
             scripts/dist/mihomo/rule-sets/blocked-asn-maxmind-ipcidr.yaml
+            scripts/dist/mihomo/rule-sets/blocked-asn-maxmind-ipcidr.json
             mihomo/rule-sets/blocked-asn-maxmind.mrs
             mihomo/rule-sets/blocked-asn-maxmind.list
+            sing-box/rule-sets/blocked-asn-maxmind.srs
             scripts/dist/mihomo/rule-sets/blocked-asn-maxmind-report.json
           if-no-files-found: error
           retention-days: 30

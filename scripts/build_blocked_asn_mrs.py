@@ -6,7 +6,9 @@ The default MetaCubeX method downloads per-ASN lists from meta-rules-dat.
 The MaxMind-compatible method fetches announced prefixes from RIPE Stat and
 merges provider-specific ranges for services that publish better source data.
 Both methods write a plain CIDR `.list`, an intermediate ipcidr YAML file, and
-ask Mihomo to convert that YAML into `.mrs`.
+ask Mihomo to convert that YAML into `.mrs`. When the sing-box options are
+given, the same prefixes are also written as a sing-box headless rule source
+and compiled into `.srs`.
 
 The provider-specific source shape in the maxmind method follows the approach
 used by:
@@ -46,6 +48,10 @@ ORACLE_IP_RANGES_URL = "https://docs.oracle.com/iaas/tools/public_ip_ranges.json
 DIGITALOCEAN_GEO_CSV_URL = "https://digitalocean.com/geo/google.csv"
 NETWORKSDB_ORG_NETWORKS_URL = "https://networksdb.io/api/org-networks"
 TELEGRAM_STATIC_PREFIXES = ("5.28.192.0/18", "109.239.140.0/24", "2a0a:f280::/32")
+
+# Binary rule-set format written into the .srs output. Version 2 is understood
+# by sing-box 1.10 and newer; the source JSON must always declare it.
+SRS_FORMAT_VERSION = 2
 
 DEFAULT_TIMEOUT_SECONDS = 60
 DEFAULT_WORKERS = 12
@@ -94,6 +100,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--mihomo", required=True, type=Path)
     parser.add_argument(
+        "--sing-box",
+        type=Path,
+        help="Path to a sing-box binary. Required to build the .srs output.",
+    )
+    parser.add_argument(
+        "--output-srs",
+        type=Path,
+        help="Write a sing-box binary rule-set to this path.",
+    )
+    parser.add_argument(
+        "--generated-srs-json",
+        type=Path,
+        help="Intermediate sing-box headless rule source for the .srs output.",
+    )
+    parser.add_argument(
         "--asn-base-url",
         default=DEFAULT_ASN_BASE_URL,
         help="Base URL for MetaCubeX ASxxxx.list files.",
@@ -122,7 +143,13 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Fail if the selected method returns no prefixes for any source ASN.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    srs_options = (args.sing_box, args.output_srs, args.generated_srs_json)
+    if any(srs_options) and not all(srs_options):
+        parser.error(
+            "--sing-box, --output-srs and --generated-srs-json must be used together"
+        )
+    return args
 
 
 def read_asns(path: Path) -> list[str]:
@@ -504,6 +531,15 @@ def write_generated_yaml(
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def write_srs_source(path: Path, prefixes: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    source = {
+        "version": SRS_FORMAT_VERSION,
+        "rules": [{"ip_cidr": prefixes}],
+    }
+    path.write_text(json.dumps(source, indent=2) + "\n", encoding="utf-8")
+
+
 def write_metacubex_report(
     path: Path,
     source: Path,
@@ -511,6 +547,8 @@ def write_metacubex_report(
     generated_yaml: Path,
     output_list: Path,
     output: Path,
+    generated_srs_json: Path | None,
+    output_srs: Path | None,
     asns: list[str],
     prefixes_by_asn: dict[str, list[str]],
     missing_asn_urls: dict[str, str],
@@ -526,6 +564,8 @@ def write_metacubex_report(
         "generated_yaml": str(generated_yaml),
         "output_list": str(output_list),
         "output": str(output),
+        "generated_srs_json": str(generated_srs_json) if generated_srs_json else None,
+        "output_srs": str(output_srs) if output_srs else None,
         "asn_count": len(asns),
         "missing_asns": missing_asns,
         "missing_asn_urls": missing_asn_urls,
@@ -547,6 +587,8 @@ def write_maxmind_report(
     generated_yaml: Path,
     output_list: Path,
     output: Path,
+    generated_srs_json: Path | None,
+    output_srs: Path | None,
     asns: list[str],
     prefixes_by_source: dict[str, list[PrefixEntry]],
     selected_provider_enrichments: Sequence[ProviderEnrichment],
@@ -565,6 +607,8 @@ def write_maxmind_report(
         "generated_yaml": str(generated_yaml),
         "output_list": str(output_list),
         "output": str(output),
+        "generated_srs_json": str(generated_srs_json) if generated_srs_json else None,
+        "output_srs": str(output_srs) if output_srs else None,
         "asn_count": len(asns),
         "missing_asns": missing_asns,
         "raw_prefix_count": raw_prefix_count,
@@ -614,6 +658,35 @@ def build_mrs(mihomo: Path, generated_yaml: Path, output: Path) -> None:
         raise RuntimeError("Mihomo failed to build the .mrs output")
     if not output.exists() or output.stat().st_size == 0:
         raise RuntimeError("Mihomo completed without producing a non-empty .mrs file")
+
+
+def build_srs(sing_box: Path, source_json: Path, output: Path) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.unlink(missing_ok=True)
+    command = [
+        str(sing_box),
+        "rule-set",
+        "compile",
+        "--output",
+        str(output),
+        str(source_json),
+    ]
+    completed = subprocess.run(command, capture_output=True, text=True, check=False)
+    if completed.returncode != 0:
+        if completed.stdout:
+            print(completed.stdout, file=sys.stderr, end="")
+        if completed.stderr:
+            print(completed.stderr, file=sys.stderr, end="")
+        raise RuntimeError("sing-box failed to build the .srs output")
+    if not output.exists() or output.stat().st_size == 0:
+        raise RuntimeError("sing-box completed without producing a non-empty .srs file")
+
+
+def build_srs_ruleset(args: argparse.Namespace, prefixes: list[str]) -> None:
+    if not args.output_srs:
+        return
+    write_srs_source(args.generated_srs_json, prefixes)
+    build_srs(args.sing_box, args.generated_srs_json, args.output_srs)
 
 
 def select_provider_enrichments(
@@ -766,6 +839,7 @@ def build_metacubex_rulesets(args: argparse.Namespace, asns: list[str]) -> None:
         "MetaCubeX meta-rules-dat ASN lists",
     )
     build_mrs(args.mihomo, args.generated_yaml, args.output)
+    build_srs_ruleset(args, prefixes)
     write_metacubex_report(
         args.report,
         args.source,
@@ -773,6 +847,8 @@ def build_metacubex_rulesets(args: argparse.Namespace, asns: list[str]) -> None:
         args.generated_yaml,
         args.output_list,
         args.output,
+        args.generated_srs_json,
+        args.output_srs,
         asns,
         prefixes_by_asn,
         missing_asn_urls,
@@ -830,12 +906,15 @@ def build_maxmind_rulesets(args: argparse.Namespace, asns: list[str]) -> None:
         "RIPE Stat announced-prefixes and provider-specific source data",
     )
     build_mrs(args.mihomo, args.generated_yaml, args.output)
+    build_srs_ruleset(args, prefixes)
     write_maxmind_report(
         args.report,
         args.source,
         args.generated_yaml,
         args.output_list,
         args.output,
+        args.generated_srs_json,
+        args.output_srs,
         asns,
         prefixes_by_source,
         selected_enrichments,
@@ -861,9 +940,12 @@ def print_build_summary(
     raw_prefix_count: int,
     collapsed_prefix_count: int,
 ) -> None:
+    outputs = [str(args.output), str(args.output_list)]
+    if args.output_srs:
+        outputs.append(str(args.output_srs))
     print(
         "Built "
-        f"{args.output} and {args.output_list} with {method} from {asn_count} ASNs "
+        f"{', '.join(outputs)} with {method} from {asn_count} ASNs "
         f"({raw_prefix_count} raw prefixes -> "
         f"{collapsed_prefix_count} collapsed prefixes)",
         flush=True,
